@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember &amp; Tide — a tiny card duel</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1026}
+  #game{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:pointer}
+  #status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="800" aria-label="Ember and Tide card game. Click a card to play it, or press number keys 1 to 7. Press Enter to end your turn."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* Ember & Tide — an original, complete, offline card duel.
+   You (the Hedgehog Knight) vs Professor Bramble the owl.
+   Both start at 20 life. Each round your energy grows (1..6) and you draw.
+   Cards cost energy and deal damage, heal, raise shields or draw cards.
+   Shields soak damage first. First duelist to drop the other to 0 life wins.
+   Mouse: click cards/buttons. Keys: 1-7 play, Enter end turn, H help,
+   S sound, R restart. All art is drawn in code; sound is WebAudio. No network. */
+
+const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+const W = 1280, H = 800;
+const statusEl = document.getElementById('status');
+
+/* ---------- seeded random (so screenshots are stable) ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+let rng = mulberry32(20261218);
+const shuffle = a => { for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]]} return a };
+
+/* ---------- card pool: four suits, readable costs and effects ---------- */
+const SUITS = {
+  ember:{name:'Ember', c1:'#ff9a3d', c2:'#c93b2e', ink:'#5c1a10'},
+  tide: {name:'Tide',  c1:'#4fd8e8', c2:'#1d6fb8', ink:'#0d3552'},
+  leaf: {name:'Leaf',  c1:'#9be15d', c2:'#2e8b57', ink:'#17452c'},
+  star: {name:'Star',  c1:'#c9a7ff', c2:'#6a3df0', ink:'#2e1a5e'},
+};
+const POOL = [
+  // suit, name, cost, damage, heal, shield, draw, copies, flavour
+  ['ember','Spark Imp',       1,3,0,0,0,3,'Small spark, big opinions.'],
+  ['ember','Cinder Fox',      2,5,0,0,0,3,'It only bites arsonists.'],
+  ['ember','Phoenix Herald',  4,8,2,0,0,1,'Arrives already applauding.'],
+  ['tide', 'Bubble Sprite',   1,0,0,4,0,3,'A shield with a giggle.'],
+  ['tide', 'Tide Mender',     2,0,5,0,0,2,'Patches heroes and sails.'],
+  ['tide', 'Leviathan Nap',   4,0,0,8,1,1,'Do not wake the ocean.'],
+  ['leaf', 'Sprout Archer',   1,2,2,0,0,3,'Aim small, grow tall.'],
+  ['leaf', 'Thorn Dryad',     3,4,0,4,0,2,'Hugs are not advised.'],
+  ['leaf', 'Ancient Grove',   4,0,7,3,0,1,'Older than the argument.'],
+  ['star', 'Comet Trickster', 2,4,0,0,1,2,'Left before the punchline.'],
+  ['star', 'Moon Oracle',     3,0,2,0,2,2,'She saw this coming.'],
+  ['star', 'Supernova Wish',  5,10,0,0,0,1,'Wish carefully. Loudly.'],
+];
+function buildDeck(){
+  const d=[];
+  for(const [suit,name,cost,dmg,heal,shield,draw,copies,flavour] of POOL)
+    for(let i=0;i<copies;i++) d.push({suit,name,cost,dmg,heal,shield,draw,flavour});
+  return shuffle(d); // 27 cards
+}
+
+/* ---------- state ---------- */
+let S;
+function newDuelist(name,title){return{name,title,hp:20,maxHp:20,shield:0,energy:1,maxEnergy:1,hand:[],deck:buildDeck(),discard:[]}}
+function drawCards(p,n){
+  for(let i=0;i<n;i++){
+    if(!p.deck.length){ p.deck=shuffle(p.discard.splice(0)); if(!p.deck.length) return; }
+    if(p.hand.length<7) p.hand.push(p.deck.pop()); else p.discard.push(p.deck.pop());
+  }
+}
+function startGame(){
+  rng = mulberry32((Math.random()*1e9)|0);
+  S = {screen:'play', round:1, turn:'you', busy:false, help:false, sound:S?S.sound:true,
+       you:newDuelist('You','Hedgehog Knight'), foe:newDuelist('Prof. Bramble','Owl of the Ember Court'),
+       log:['The duel begins. Spend energy, then End Turn.'], lastPlayed:null, floaters:[], particles:[], shake:0, winner:null};
+  S.you.shield=2; drawCards(S.you,5); drawCards(S.foe,5);
+  announce('Your turn. Round 1, energy 1.');
+}
+S = {screen:'title', sound:true, help:false, floaters:[], particles:[], log:[], shake:0};
+
+/* ---------- sound (synthesised, no files) ---------- */
+let AC=null;
+function beep(f,d=0.09,type='sine',g=0.05){
+  if(!S.sound) return;
+  try{ AC=AC||new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), v=AC.createGain();
+    o.type=type; o.frequency.value=f; v.gain.setValueAtTime(g,AC.currentTime);
+    v.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+d);
+    o.connect(v).connect(AC.destination); o.start(); o.stop(AC.currentTime+d);
+  }catch(e){}
+}
+const sfx = { play:()=>{beep(520,.08,'triangle');setTimeout(()=>beep(780,.1,'triangle'),60)},
+  hurt:()=>beep(160,.18,'sawtooth',.06), heal:()=>{beep(660,.1);setTimeout(()=>beep(990,.14),80)},
+  shield:()=>beep(340,.12,'square',.03), turn:()=>beep(440,.07), win:()=>[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,.22,'triangle',.06),i*130)),
+  lose:()=>[392,330,262,196].forEach((f,i)=>setTimeout(()=>beep(f,.25,'triangle',.06),i*150)) };
+
+function announce(t){ statusEl.textContent=t; }
+function log(t){ S.log.push(t); if(S.log.length>5) S.log.shift(); }
+function floater(x,y,text,color){ S.floaters.push({x,y,text,color,t:0}); }
+function burst(x,y,color,n=16){ for(let i=0;i<n;i++){const a=rng()*6.28,v=1+rng()*3.4;
+  S.particles.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-1.2,t:0,color,r:2+rng()*3});} }
+
+/* ---------- rules ---------- */
+function applyCard(who, card){
+  const me = who==='you'?S.you:S.foe, op = who==='you'?S.foe:S.you;
+  me.energy -= card.cost;
+  S.lastPlayed = {card, who, t:0};
+  const bits=[];
+  if(card.dmg){
+    const soaked=Math.min(op.shield,card.dmg); op.shield-=soaked;
+    const dealt=card.dmg-soaked; op.hp=Math.max(0,op.hp-dealt);
+    bits.push(dealt?`deals ${dealt}`:`blocked by shield`);
+    const p = who==='you'?{x:150,y:120}:{x:150,y:660};
+    floater(p.x,p.y, dealt?`-${dealt} life`:'BLOCKED', '#ff6b5e');
+    burst(p.x,p.y,'#ff9a3d',18); S.shake=dealt?7:2; sfx.hurt();
+  }
+  if(card.heal){ const h=Math.min(card.heal,me.maxHp-me.hp); me.hp+=h; bits.push(`heals ${h}`);
+    floater(150, who==='you'?660:120, `+${h} life`, '#7be495'); sfx.heal(); }
+  if(card.shield){ me.shield+=card.shield; bits.push(`+${card.shield} shield`);
+    floater(150, who==='you'?630:150, `+${card.shield} shield`, '#6fd3ff'); sfx.shield(); }
+  if(card.draw){ drawCards(me,card.draw); bits.push(`draws ${card.draw}`); }
+  log(`${me.name} plays ${card.name} — ${bits.join(', ')}.`);
+  if(op.hp<=0) endGame(who);
+}
+function endGame(winner){
+  S.winner=winner; S.screen = winner==='you'?'win':'loss'; S.busy=false;
+  if(winner==='you'){ sfx.win(); burst(640,300,'#ffd166',60); burst(420,380,'#4fd8e8',40); burst(860,380,'#c9a7ff',40); }
+  else sfx.lose();
+  announce(winner==='you'?'You win the duel.':'Professor Bramble wins the duel.');
+}
+function playFromHand(i){
+  if(S.screen!=='play'||S.turn!=='you'||S.busy) return;
+  const card=S.you.hand[i]; if(!card) return;
+  if(card.cost>S.you.energy){ log(`Not enough energy for ${card.name} (cost ${card.cost}).`); beep(200,.1,'square',.04); return; }
+  S.you.hand.splice(i,1); S.you.discard.push(card); sfx.play(); applyCard('you',card);
+}
+function endTurn(){
+  if(S.screen!=='play'||S.turn!=='you'||S.busy) return;
+  S.turn='foe'; S.busy=true; sfx.turn(); log('Professor Bramble considers the board…');
+  setTimeout(foeTurn, 650);
+}
+function foeTurn(){
+  if(S.screen!=='play') return;
+  const f=S.foe;
+  f.maxEnergy=Math.min(6,S.round); f.energy=f.maxEnergy; drawCards(f,1);
+  const step=()=>{
+    if(S.screen!=='play') return;
+    // simple, readable AI: lethal first, heal when hurt, else biggest affordable hit
+    const afford=f.hand.map((c,i)=>[c,i]).filter(([c])=>c.cost<=f.energy);
+    if(!afford.length){ finishFoe(); return; }
+    afford.sort((a,b)=>{
+      const score=c=> (c.dmg>=S.you.hp+S.you.shield?100:0) + c.dmg*3 + (f.hp<=8?c.heal*3:c.heal) + c.shield*1.4 + c.draw*2 - c.cost*0.4;
+      return score(b[0])-score(a[0]);
+    });
+    const [card,i]=afford[0];
+    if(card.dmg===0 && card.heal>0 && f.hp>16 && f.energy<3){ finishFoe(); return; }
+    f.hand.splice(i,1); f.discard.push(card); sfx.play(); applyCard('foe',card);
+    if(S.screen==='play') setTimeout(step, 720);
+  };
+  step();
+}
+function finishFoe(){
+  if(S.screen!=='play') return;
+  S.round++; S.turn='you'; S.busy=false;
+  S.you.maxEnergy=Math.min(6,S.round); S.you.energy=S.you.maxEnergy; drawCards(S.you,2);
+  log(`Round ${S.round} — your energy refills to ${S.you.maxEnergy}.`);
+  announce(`Your turn. Round ${S.round}, energy ${S.you.energy}, life ${S.you.hp}, opponent life ${S.foe.hp}.`);
+  sfx.turn();
+}
+
+/* ---------- drawing helpers ---------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function text(t,x,y,size,color='#fff',align='left',weight=700,font='Georgia,serif'){
+  ctx.fillStyle=color; ctx.font=`${weight} ${size}px ${font}`; ctx.textAlign=align; ctx.textBaseline='middle'; ctx.fillText(t,x,y);
+}
+function wrap(t,x,y,maxW,size,color,align='center',lh=1.25){
+  ctx.font=`600 ${size}px Georgia,serif`;
+  const words=t.split(' '); let line='', yy=y;
+  for(const w of words){ if(ctx.measureText(line+' '+w).width>maxW && line){ text(line,x,yy,size,color,align,600); line=w; yy+=size*lh; } else line=line?line+' '+w:w; }
+  if(line) text(line,x,yy,size,color,align,600);
+  return yy;
+}
+function background(){
+  const g=ctx.createRadialGradient(640,380,80,640,420,820);
+  g.addColorStop(0,'#1d4e5e'); g.addColorStop(.55,'#14324a'); g.addColorStop(1,'#0b1026');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // felt table
+  ctx.save(); ctx.translate(640,405); ctx.scale(1,.62);
+  const tg=ctx.createRadialGradient(0,0,60,0,0,560);
+  tg.addColorStop(0,'#237a6b'); tg.addColorStop(.8,'#17594f'); tg.addColorStop(1,'#0f3d38');
+  ctx.fillStyle=tg; ctx.beginPath(); ctx.arc(0,0,560,0,6.29); ctx.fill();
+  ctx.lineWidth=10; ctx.strokeStyle='#8a5a2b'; ctx.stroke();
+  ctx.lineWidth=2; ctx.strokeStyle='rgba(255,209,102,.5)';
+  ctx.beginPath(); ctx.arc(0,0,520,0,6.29); ctx.stroke(); ctx.restore();
+  // drifting motes / stars
+  ctx.fillStyle='rgba(255,235,190,.55)';
+  for(let i=0;i<70;i++){ const x=(i*173)%W, y=(i*97)%H; ctx.globalAlpha=.25+((i*37)%10)/18;
+    ctx.beginPath(); ctx.arc(x,y,i%5?1.4:2.4,0,6.29); ctx.fill(); }
+  ctx.globalAlpha=1;
+}
+function suitIcon(suit,x,y,s,color){
+  ctx.save(); ctx.translate(x,y); ctx.fillStyle=color; ctx.strokeStyle=color;
+  if(suit==='ember'){ ctx.beginPath(); ctx.moveTo(0,-s); ctx.bezierCurveTo(s*.8,-s*.2,s*.55,s*.7,0,s);
+    ctx.bezierCurveTo(-s*.55,s*.7,-s*.8,-s*.2,0,-s); ctx.fill();
+    ctx.fillStyle='rgba(255,240,200,.9)'; ctx.beginPath(); ctx.arc(0,s*.35,s*.32,0,6.29); ctx.fill(); }
+  else if(suit==='tide'){ ctx.beginPath(); ctx.moveTo(0,-s); ctx.bezierCurveTo(s*.75,s*.1,s*.6,s,s*.1,s);
+    ctx.bezierCurveTo(-s*.6,s,-s*.75,s*.1,0,-s); ctx.fill(); }
+  else if(suit==='leaf'){ ctx.rotate(-.6); ctx.beginPath(); ctx.moveTo(0,-s);
+    ctx.bezierCurveTo(s,s*.1,0,s,0,s); ctx.bezierCurveTo(0,s,-s,s*.1,0,-s); ctx.fill();
+    ctx.lineWidth=2; ctx.strokeStyle='rgba(255,255,255,.75)';
+    ctx.beginPath(); ctx.moveTo(0,-s*.8); ctx.lineTo(0,s*.85); ctx.stroke(); }
+  else { ctx.beginPath(); for(let i=0;i<10;i++){const a=-Math.PI/2+i*Math.PI/5, r=i%2?s*.45:s;
+    ctx[i?'lineTo':'moveTo'](Math.cos(a)*r,Math.sin(a)*r);} ctx.closePath(); ctx.fill(); }
+  ctx.restore();
+}
+function effectLine(c){
+  const b=[]; if(c.dmg)b.push(`⚔ ${c.dmg} damage`); if(c.heal)b.push(`✚ heal ${c.heal}`);
+  if(c.shield)b.push(`⛨ +${c.shield} shield`); if(c.draw)b.push(`🂠 draw ${c.draw}`);
+  return b.join('   ');
+}
+function drawCard(c,x,y,w,h,opts={}){
+  const s=SUITS[c.suit], lift=opts.lift||0; y-=lift;
+  ctx.save();
+  if(opts.rot){ctx.translate(x+w/2,y+h/2);ctx.rotate(opts.rot);ctx.translate(-w/2,-h/2);x=0;y=0;}
+  ctx.shadowColor='rgba(0,0,0,.5)'; ctx.shadowBlur=lift?22:10; ctx.shadowOffsetY=lift?12:5;
+  const g=ctx.createLinearGradient(x,y,x,y+h); g.addColorStop(0,'#fff8ea'); g.addColorStop(1,'#f3e2c2');
+  rr(x,y,w,h,w*.09); ctx.fillStyle=g; ctx.fill(); ctx.shadowBlur=0; ctx.shadowOffsetY=0;
+  ctx.lineWidth=opts.glow?4:2.5; ctx.strokeStyle=opts.glow?'#ffd166':s.c2; ctx.stroke();
+  // art window
+  const ag=ctx.createLinearGradient(x,y,x+w,y+h*.52); ag.addColorStop(0,s.c1); ag.addColorStop(1,s.c2);
+  rr(x+w*.07,y+h*.06,w*.86,h*.44,w*.06); ctx.fillStyle=ag; ctx.fill();
+  ctx.save(); rr(x+w*.07,y+h*.06,w*.86,h*.44,w*.06); ctx.clip();
+  ctx.fillStyle='rgba(255,255,255,.25)';
+  for(let i=0;i<9;i++){ctx.beginPath();ctx.arc(x+w*(.15+(i*29)%70/100),y+h*(.12+(i*17)%32/100),w*.035,0,6.29);ctx.fill();}
+  suitIcon(c.suit,x+w/2,y+h*.28,w*.21,'rgba(255,255,255,.95)');
+  ctx.restore();
+  // cost gem
+  ctx.beginPath(); ctx.arc(x+w*.14,y+h*.09,w*.115,0,6.29);
+  ctx.fillStyle='#2b6cb0'; ctx.fill(); ctx.lineWidth=2.5; ctx.strokeStyle='#ffd166'; ctx.stroke();
+  text(String(c.cost),x+w*.14,y+h*.095,w*.13,'#fff','center',800,'Arial');
+  text('⚡',x+w*.86,y+h*.09,w*.11,'#b7791f','center',800,'Arial');
+  // name + suit
+  text(c.name,x+w/2,y+h*.575,Math.min(w*.115,17),s.ink,'center',800);
+  text(s.name.toUpperCase(),x+w/2,y+h*.645,w*.075,s.c2,'center',800,'Arial');
+  // effect + flavour
+  if(w>105){ wrap(effectLine(c),x+w/2,y+h*.72,w*.88,w*.088,'#33302a','center',1.2);
+    wrap('“'+c.flavour+'”',x+w/2,y+h*.875,w*.86,w*.072,'#7a6a4f','center',1.2); }
+  else text(effectLine(c).replace(' damage','').replace(' shield','⛨'),x+w/2,y+h*.76,w*.1,'#33302a','center',800,'Arial');
+  if(opts.dim){ rr(x,y,w,h,w*.09); ctx.fillStyle='rgba(20,24,48,.45)'; ctx.fill(); }
+  ctx.restore();
+}
+function drawBack(x,y,w,h){
+  rr(x,y,w,h,w*.09); const g=ctx.createLinearGradient(x,y,x+w,y+h);
+  g.addColorStop(0,'#3b2a6e'); g.addColorStop(1,'#1d4e5e'); ctx.fillStyle=g; ctx.fill();
+  ctx.lineWidth=2.5; ctx.strokeStyle='#ffd166'; ctx.stroke();
+  suitIcon('star',x+w/2,y+h/2,w*.22,'rgba(255,209,102,.9)');
+}
+function portrait(kind,x,y,r){
+  ctx.save(); ctx.translate(x,y);
+  ctx.beginPath(); ctx.arc(0,0,r,0,6.29);
+  const g=ctx.createRadialGradient(-r*.3,-r*.4,r*.2,0,0,r);
+  if(kind==='owl'){g.addColorStop(0,'#8a5a8e');g.addColorStop(1,'#3b2a6e');}
+  else{g.addColorStop(0,'#ffe3b3');g.addColorStop(1,'#c98a4b');}
+  ctx.fillStyle=g; ctx.fill(); ctx.lineWidth=3; ctx.strokeStyle='#ffd166'; ctx.stroke();
+  ctx.clip();
+  if(kind==='owl'){
+    ctx.fillStyle='#5b3a6e';
+    ctx.beginPath();ctx.moveTo(-r*.7,-r*.55);ctx.lineTo(-r*.25,-r*1.05);ctx.lineTo(-r*.05,-r*.5);ctx.fill();
+    ctx.beginPath();ctx.moveTo(r*.7,-r*.55);ctx.lineTo(r*.25,-r*1.05);ctx.lineTo(r*.05,-r*.5);ctx.fill();
+    ctx.fillStyle='#f3e2c2'; ctx.beginPath();ctx.ellipse(0,r*.25,r*.55,r*.6,0,0,6.29);ctx.fill();
+    for(const sx of[-1,1]){ ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(sx*r*.34,-r*.18,r*.3,0,6.29);ctx.fill();
+      ctx.fillStyle='#241b3a';ctx.beginPath();ctx.arc(sx*r*.34,-r*.18,r*.15,0,6.29);ctx.fill();
+      ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(sx*r*.28,-r*.26,r*.05,0,6.29);ctx.fill(); }
+    ctx.fillStyle='#ffb703'; ctx.beginPath();ctx.moveTo(-r*.14,r*.12);ctx.lineTo(r*.14,r*.12);ctx.lineTo(0,r*.34);ctx.fill();
+    ctx.strokeStyle='#ffd166';ctx.lineWidth=3;ctx.beginPath();ctx.arc(-r*.34,-r*.18,r*.38,0,6.29);ctx.stroke();
+    ctx.beginPath();ctx.arc(r*.34,-r*.18,r*.38,0,6.29);ctx.stroke();
+  } else {
+    // hedgehog knight: spines, face, tiny helmet plume
+    ctx.fillStyle='#6b4423';
+    for(let i=0;i<14;i++){const a=Math.PI*(.95+i/13*1.15);
+      ctx.beginPath();ctx.moveTo(Math.cos(a)*r*.55,Math.sin(a)*r*.55);
+      ctx.lineTo(Math.cos(a+.12)*r*1.02,Math.sin(a+.12)*r*1.02);
+      ctx.lineTo(Math.cos(a+.24)*r*.55,Math.sin(a+.24)*r*.55);ctx.fill();}
+    ctx.fillStyle='#ffe3b3'; ctx.beginPath();ctx.ellipse(r*.12,r*.12,r*.58,r*.52,0,0,6.29);ctx.fill();
+    ctx.fillStyle='#241b3a'; ctx.beginPath();ctx.arc(r*.3,-r*.02,r*.09,0,6.29);ctx.fill();
+    ctx.fillStyle='#fff'; ctx.beginPath();ctx.arc(r*.33,-r*.06,r*.03,0,6.29);ctx.fill();
+    ctx.fillStyle='#8a4b2a'; ctx.beginPath();ctx.arc(r*.68,r*.18,r*.11,0,6.29);ctx.fill();
+    ctx.strokeStyle='#8a4b2a';ctx.lineWidth=3;ctx.beginPath();ctx.arc(r*.42,r*.3,r*.2,.2,1.5);ctx.stroke();
+    ctx.fillStyle='#ff6b5e'; ctx.beginPath();ctx.ellipse(-r*.05,-r*.78,r*.16,r*.34,-.5,0,6.29);ctx.fill();
+    ctx.fillStyle='#c0c8d8'; ctx.beginPath();ctx.arc(-r*.05,-r*.42,r*.5,Math.PI,0);ctx.fill();
+  }
+  ctx.restore();
+}
+function duelistPanel(p,x,y,kind,active){
+  rr(x,y,300,104,16); ctx.fillStyle=active?'rgba(255,209,102,.20)':'rgba(10,16,40,.55)'; ctx.fill();
+  ctx.lineWidth=active?3:1.5; ctx.strokeStyle=active?'#ffd166':'rgba(255,255,255,.25)'; ctx.stroke();
+  portrait(kind,x+52,y+52,40);
+  text(p.name,x+104,y+26,21,'#fff','left',800);
+  text(p.title,x+104,y+50,13,'#cfe3ff','left',600,'Arial');
+  // life bar
+  rr(x+104,y+64,176,20,10); ctx.fillStyle='rgba(0,0,0,.45)'; ctx.fill();
+  const frac=Math.max(0,p.hp/p.maxHp);
+  rr(x+106,y+66,172*frac,16,8);
+  ctx.fillStyle=frac>.45?'#58cc7a':frac>.22?'#ffb703':'#ff6b5e'; ctx.fill();
+  text(`♥ ${p.hp} / ${p.maxHp}`,x+192,y+74,15,'#fff','center',800,'Arial');
+  if(p.shield>0){ ctx.beginPath();ctx.arc(x+88,y+88,17,0,6.29);ctx.fillStyle='#2b6cb0';ctx.fill();
+    ctx.lineWidth=2;ctx.strokeStyle='#aee3ff';ctx.stroke();
+    text('⛨'+p.shield,x+88,y+89,14,'#fff','center',800,'Arial'); }
+}
+function button(x,y,w,h,label,opts={}){
+  rr(x,y,w,h,14);
+  const g=ctx.createLinearGradient(x,y,x,y+h);
+  if(opts.disabled){g.addColorStop(0,'#5a6478');g.addColorStop(1,'#3c4356');}
+  else if(opts.primary){g.addColorStop(0,'#ffd166');g.addColorStop(1,'#f08c2e');}
+  else{g.addColorStop(0,'#2a6f7e');g.addColorStop(1,'#174a5e');}
+  ctx.fillStyle=g; ctx.fill(); ctx.lineWidth=2; ctx.strokeStyle='rgba(255,255,255,.65)'; ctx.stroke();
+  text(label,x+w/2,y+h/2,opts.size||20,opts.primary?'#4a2a08':'#fff','center',800,'Arial');
+  return {x,y,w,h,label};
+}
+
+/* ---------- screens ---------- */
+let hit=[]; // clickable regions rebuilt every frame
+let mouse={x:-99,y:-99};
+function drawTitle(){
+  background();
+  portrait('owl',238,332,78); portrait('hog',1042,332,78);
+  text('EMBER & TIDE',640,128,76,'#ffd166','center',900);
+  text('A  T I N Y   C A R D   D U E L',640,182,22,'#cfe3ff','center',700,'Arial');
+  wrap('Outwit Professor Bramble in a 20-life duel of ember, tide, leaf and star. '+
+       'Spend growing energy, raise shields, heal at the perfect moment — and land the last spark.',
+       640,232,540,19,'#eef4ff','center',1.35);
+  const sample=[POOL[1],POOL[5],POOL[8],POOL[11]].map(p=>({suit:p[0],name:p[1],cost:p[2],dmg:p[3],heal:p[4],shield:p[5],draw:p[6],flavour:p[8]}));
+  sample.forEach((c,i)=>drawCard(c,398+i*124,318,132,184,{rot:(i-1.5)*.07,lift:i%2?8:0}));
+  hit.push({...button(520,548,240,62,'▶  START DUEL',{primary:true,size:24}),act:()=>startGame()});
+  hit.push({...button(520,626,240,48,'How to play (H)',{size:18}),act:()=>{S.help=!S.help}});
+  text('Mouse or keys 1–7 play a card · Enter ends turn · S sound · R restart',640,716,16,'#bcd2f5','center',600,'Arial');
+  if(S.help) drawHelp();
+}
+function drawHelp(){
+  rr(340,190,600,420,20); ctx.fillStyle='rgba(8,12,34,.94)'; ctx.fill();
+  ctx.lineWidth=2.5; ctx.strokeStyle='#ffd166'; ctx.stroke();
+  text('How to play',640,238,34,'#ffd166','center',900);
+  const lines=[
+    '♥  Both duelists start with 20 life. Reduce the Professor to 0.',
+    '⚡  Energy refills and grows each round: 1, 2, 3 … up to 6.',
+    '🂠  You draw two cards each round; the Professor draws one.',
+    '⛨  Shields soak damage before life is lost, and they stack.',
+    '⚔  Ember hits hard · Tide shields & heals · Leaf does both ·',
+    '      Star draws cards and lands the Supernova Wish.',
+    'Click a glowing card (or press 1–7), then End Turn (Enter).',
+  ];
+  lines.forEach((l,i)=>text(l,392,292+i*40,19,'#eef4ff','left',600,'Arial'));
+  hit.push({...button(545,548,190,46,'Close',{primary:true,size:18}),act:()=>{S.help=false}});
+}
+function drawPlay(){
+  background();
+  const you=S.you, foe=S.foe;
+  duelistPanel(foe,28,24,'owl',S.turn==='foe');
+  duelistPanel(you,28,668,'hog',S.turn==='you');
+  text(`⚡ ${you.energy}/${you.maxEnergy}`,316,694,19,'#ffd166','right',800,'Arial');
+  // opponent hand (face-up mini cards, so the table reads at a glance)
+  text(`Professor's hand · deck ${foe.deck.length}`,640,34,15,'#cfe3ff','center',700,'Arial');
+  const fw=92, gap=8, total=foe.hand.length*(fw+gap)-gap;
+  foe.hand.forEach((c,i)=>drawCard(c,640-total/2+i*(fw+gap),48,fw,128,{}));
+  drawBack(1146,48,76,106); text(String(foe.deck.length),1184,172,16,'#fff','center',800,'Arial');
+  // centre emblem + last played
+  ctx.save(); ctx.translate(640,392);
+  ctx.beginPath();ctx.arc(0,0,58,0,6.29);ctx.fillStyle='rgba(10,16,40,.55)';ctx.fill();
+  ctx.lineWidth=2.5;ctx.strokeStyle='#ffd166';ctx.stroke();
+  suitIcon('ember',-20,0,24,'#ff9a3d'); suitIcon('tide',22,2,24,'#4fd8e8');
+  text(`ROUND ${S.round}`,0,84,17,'#ffd166','center',800,'Arial');
+  ctx.restore();
+  if(S.lastPlayed){
+    const lp=S.lastPlayed;
+    drawCard(lp.card, lp.who==='you'?742:406, 300, 132,184,{rot:lp.who==='you'?.06:-.06,glow:true});
+    text(lp.who==='you'?'You played':'Bramble played', lp.who==='you'?808:472, 282, 15,'#ffe9b8','center',800,'Arial');
+  }
+  // battle log
+  rr(28,300,292,176,16); ctx.fillStyle='rgba(10,16,40,.55)'; ctx.fill();
+  ctx.lineWidth=1.5; ctx.strokeStyle='rgba(255,255,255,.25)'; ctx.stroke();
+  text('DUEL LOG',48,326,15,'#ffd166','left',800,'Arial');
+  S.log.slice(-4).forEach((l,i)=>wrap(l,48,356+i*34,254,14.5,'#e6efff','left',1.2));
+  // energy + deck, player side
+  text(`your deck ${you.deck.length} · discard ${you.discard.length}`,1162,756,14,'#cfe3ff','center',600,'Arial');
+  // player hand
+  const cw=148,ch=206,cgap=10, tw=you.hand.length*(cw+cgap)-cgap, x0=640-tw/2+40;
+  you.hand.forEach((c,i)=>{
+    const x=x0+i*(cw+cgap), y=566;
+    const hover = mouse.x>x&&mouse.x<x+cw&&mouse.y>y-16&&mouse.y<y+ch;
+    const playable = S.turn==='you'&&!S.busy&&c.cost<=you.energy;
+    drawCard(c,x,y,cw,ch,{lift:hover&&playable?18:0,glow:playable,dim:!playable&&S.turn==='you'});
+    text(String(i+1),x+cw-14,y+ch-14,14,'#7a6a4f','center',800,'Arial');
+    hit.push({x,y:y-18,w:cw,h:ch+18,act:()=>playFromHand(i)});
+  });
+  // controls
+  const canEnd=S.turn==='you'&&!S.busy;
+  hit.push({...button(1072,560,180,58,canEnd?'END TURN ⏎':'…thinking',{primary:canEnd,disabled:!canEnd,size:20}),act:endTurn});
+  hit.push({...button(1072,632,84,44,'H help',{size:16}),act:()=>{S.help=!S.help}});
+  hit.push({...button(1168,632,84,44,S.sound?'♪ on':'♪ off',{size:16}),act:()=>{S.sound=!S.sound}});
+  hit.push({...button(1072,688,180,44,'↻ Restart (R)',{size:16}),act:()=>startGame()});
+  text(S.turn==='you'?'Your turn — click a glowing card':'Professor Bramble is playing…',
+       640,540,19,'#ffe9b8','center',800,'Arial');
+  if(S.help) drawHelp();
+}
+function drawEnd(win){
+  background();
+  portrait(win?'hog':'owl',640,252,96);
+  text(win?'VICTORY!':'DEFEAT',640,412,72,win?'#ffd166':'#ff8a7a','center',900);
+  wrap(win?'The last spark lands. Professor Bramble bows, singed but gracious: “A most original duel.”'
+          :'The Professor adjusts his spectacles over your fallen cards: “Same time tomorrow, little knight?”',
+       640,472,680,20,'#eef4ff','center',1.35);
+  if(S.you) text(`Final life — You ♥ ${S.you.hp}   ·   Professor Bramble ♥ ${S.foe.hp}   ·   Rounds ${S.round}`,
+                 640,548,19,'#cfe3ff','center',700,'Arial');
+  hit.push({...button(500,592,280,62,'↻  PLAY AGAIN',{primary:true,size:23}),act:()=>startGame()});
+  hit.push({...button(520,668,240,48,'Title screen',{size:18}),act:()=>{S.screen='title'}});
+}
+
+/* ---------- main loop / input ---------- */
+function frame(){
+  hit=[];
+  ctx.save();
+  if(S.shake>0){ ctx.translate((Math.random()-.5)*S.shake,(Math.random()-.5)*S.shake); S.shake*=.82; if(S.shake<.4)S.shake=0; }
+  if(S.screen==='title') drawTitle();
+  else if(S.screen==='play') drawPlay();
+  else drawEnd(S.screen==='win');
+  // particles + floaters
+  S.particles=S.particles.filter(p=>p.t<46);
+  for(const p of S.particles){p.t++;p.x+=p.vx;p.y+=p.vy;p.vy+=.05;
+    ctx.globalAlpha=1-p.t/46;ctx.fillStyle=p.color;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,6.29);ctx.fill();}
+  ctx.globalAlpha=1;
+  S.floaters=S.floaters.filter(f=>f.t<70);
+  for(const f of S.floaters){f.t++;text(f.text,f.x,f.y-f.t*.7,26,f.color,'center',900,'Arial');}
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+function toGame(e){ const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)/r.width*W, y:(e.clientY-r.top)/r.height*H}; }
+cv.addEventListener('pointermove',e=>{mouse=toGame(e)});
+cv.addEventListener('pointerdown',e=>{
+  const m=toGame(e);
+  for(let i=hit.length-1;i>=0;i--){const h=hit[i];
+    if(m.x>=h.x&&m.x<=h.x+h.w&&m.y>=h.y&&m.y<=h.y+h.h){h.act();return;}}
+});
+window.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k>='1'&&k<='7') playFromHand(+k-1);
+  else if(k==='enter'){ if(S.screen==='title'||S.screen==='win'||S.screen==='loss') startGame(); else endTurn(); }
+  else if(k==='h') S.help=!S.help;
+  else if(k==='s') S.sound=!S.sound;
+  else if(k==='r'&&S.screen!=='title') startGame();
+});
+
+/* ---------- screenshot staging: ?shot=title|play|win|loss (real renders) ---------- */
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot==='play'||shot==='win'||shot==='loss'){
+  rng=mulberry32(4242); startGame(); rng=mulberry32(4242);
+  // stage a readable mid-duel: fixed hands, life totals, shields and log
+  const pick=n=>{const p=POOL.find(q=>q[1]===n);
+    return{suit:p[0],name:p[1],cost:p[2],dmg:p[3],heal:p[4],shield:p[5],draw:p[6],flavour:p[8]}};
+  S.round=4; S.you.hp=14; S.you.shield=4; S.you.maxEnergy=4; S.you.energy=3;
+  S.foe.hp=11; S.foe.shield=3; S.foe.maxEnergy=4; S.foe.energy=0;
+  S.you.hand=['Cinder Fox','Bubble Sprite','Moon Oracle','Sprout Archer','Supernova Wish'].map(pick);
+  S.foe.hand=['Spark Imp','Tide Mender','Thorn Dryad','Comet Trickster'].map(pick);
+  S.lastPlayed={card:pick('Phoenix Herald'),who:'you',t:0};
+  S.log=['Bramble plays Thorn Dryad — deals 0, +4 shield.',
+         'You play Phoenix Herald — deals 5, heals 2.',
+         'Round 4 — your energy refills to 4.'];
+  if(shot==='win'){S.foe.hp=0;S.screen='win';S.winner='you';}
+  if(shot==='loss'){S.you.hp=0;S.screen='loss';S.winner='foe';}
+}
+frame();
+</script>
+</body>
+</html>
