@@ -350,8 +350,9 @@ function drawHelp(){
     '⚔  Ember hits hard · Tide shields & heals · Leaf does both ·',
     '      Star draws cards and lands the Supernova Wish.',
     'Click a glowing card (or press 1–7), then End Turn (Enter).',
+    'T returns to the title screen; R restarts the duel.',
   ];
-  lines.forEach((l,i)=>text(l,392,292+i*40,19,'#eef4ff','left',600,'Arial'));
+  lines.forEach((l,i)=>text(l,392,284+i*34,19,'#eef4ff','left',600,'Arial'));
   hit.push({...button(545,548,190,46,'Close',{primary:true,size:18}),act:()=>{S.help=false}});
 }
 function drawPlay(){
@@ -450,6 +451,7 @@ window.addEventListener('keydown',e=>{
   else if(k==='h') S.help=!S.help;
   else if(k==='s') S.sound=!S.sound;
   else if(k==='r'&&S.screen!=='title') startGame();
+  else if(k==='t'){ S.screen='title'; S.help=false; }
 });
 
 /* ---------- screenshot staging: ?shot=title|play|win|loss (real renders) ---------- */
